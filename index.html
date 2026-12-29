@@ -79,10 +79,10 @@ const ink = input.getContext("2d", { willReadFrequently: true });
 const shot = document.createElement("canvas");
 const shotInk = shot.getContext("2d", { alpha: false });
 const tensorData = new Float32Array(3 * W * H);
-const SIGNS = new Set(["신호등", "정지 표지판"]);
-const zoomCanvas = document.createElement("canvas");
-zoomCanvas.width = W; zoomCanvas.height = H;
-const zoomInk = zoomCanvas.getContext("2d", { willReadFrequently: true });
+const LIGHT_W = 1280, LIGHT_H = 400;
+const lightCanvas = document.createElement("canvas");
+lightCanvas.width = LIGHT_W; lightCanvas.height = LIGHT_H;
+const lightInk = lightCanvas.getContext("2d", { willReadFrequently: true });
 const laneInput = document.createElement("canvas");
 laneInput.width = LW; laneInput.height = LH;
 const laneInk = laneInput.getContext("2d", { willReadFrequently: true });
@@ -166,37 +166,83 @@ async function findLanes(source) {
   maskInk.putImageData(image, 0, 0); hasMask = true;
 }
 
-// 신호등은 작아서 전체 화면에서는 안 보인다. 소실점 위쪽만 원본 크기로 잘라 따로 찾는다.
-async function findSigns(source, width, height) {
-  const w = width * 0.4, h = Math.min(height, w * H / W);
-  const x = Math.min(width - w, Math.max(0, camera.vx * width - w / 2));
-  const y = Math.min(height - h, Math.max(0, (camera.vy + 0.05) * height - h));
-  zoomInk.drawImage(source, x, y, w, h, 0, 0, W, W * h / w);
-  const found = (await detect(zoomCanvas, W, H)).filter(d => SIGNS.has(d.kind) && d.score >= 0.25);
-  return found.map(d => ({
-    kind: d.kind, score: d.score, light: d.kind === "신호등" ? lightColor(zoomInk, d, W, H) : undefined,
-    x0: (x + d.x0 * w) / width, x1: (x + d.x1 * w) / width, y0: (y + d.y0 * h) / height, y1: (y + d.y1 * h) / height }));
+// 국내 가로형 신호등 찾기: 켜진 등(색 덩어리) 옆에 검은 가로 상자가 이어지는지 본다.
+function findKoreanLights(px, W, H) {
+  const lum = (x, y) => { const i = (y * W + x) * 4; return 0.3 * px[i] + 0.59 * px[i + 1] + 0.11 * px[i + 2]; };
+  const color = new Uint8Array(W * H);
+  for (let i = 0, k = 0; k < color.length; k++, i += 4) {
+    const r = px[i], g = px[i + 1], b = px[i + 2], hi = Math.max(r, g, b), lo = Math.min(r, g, b), d = hi - lo;
+    if (hi < 95 || d < hi * 0.24) continue;
+    let h = hi === r ? (g - b) / d : hi === g ? 2 + (b - r) / d : 4 + (r - g) / d; h = (h * 60 + 360) % 360;
+    if (h > 125 && h < 188) color[k] = 1; else if (d < hi * 0.45 || hi < 130) continue;
+    else if (h < 14 || h > 345) color[k] = 2; else if (h > 28 && h < 55) color[k] = 3;
+  }
+  let rough = 0;
+  const mean = (x0, x1, y0, y1) => { x0 = Math.round(x0); x1 = Math.round(x1); y0 = Math.round(y0); y1 = Math.round(y1);
+    if (x0 < 0 || y0 < 0 || x1 > W || y1 > H || x1 <= x0 || y1 <= y0) return null;
+    let s = 0, q = 0, n = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const v = lum(x, y); s += v; q += v * v; n++; }
+    s /= n; rough = Math.sqrt(Math.max(0, q / n - s * s)); return s; };
+  const out = [], stack = [];
+  for (let start = 0; start < color.length; start++) {
+    const c = color[start]; if (!c) continue;
+    let n = 0, x0 = W, x1 = 0, y0 = H, y1 = 0; stack.push(start); color[start] = 0;
+    while (stack.length) { const k = stack.pop(), x = k % W, y = (k - x) / W; n++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (const q of [x > 0 ? k - 1 : -1, x < W - 1 ? k + 1 : -1, k - W, k + W]) if (q >= 0 && q < color.length && color[q] === c) { color[q] = 0; stack.push(q); } }
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, d = (w + h) / 2;
+    if (d < 4 || d > 40 || w / h > 1.8 || h / w > 2 || n < w * h * 0.5) continue;
+    const cy = (y0 + y1 + 1) / 2, half = Math.max(1, d * 0.35);
+    // 녹색은 왼쪽으로, 적색은 오른쪽으로 상자가 이어진다. 황색은 양쪽을 모두 본다.
+    const probe = side => { const e = side < 0 ? x0 : x1 + 1, a = e + side * d * 0.35, b = e + side * d * 2.4;
+      const l = Math.min(a, b), r = Math.max(a, b), body = mean(l, r, cy - half, cy + half);
+      const uneven = rough;
+      if (body === null || body > 135 || uneven > 22) return null;
+      const up = mean(l, r, cy - d * 1.9, cy - d * 1.2), down = mean(l, r, cy + d * 1.2, cy + d * 1.9);
+      if (up === null || down === null) return null;
+      const g1 = up - body, g2 = down - body; return Math.min(g1, g2) > (c === 1 ? 4 : 25) && Math.max(g1, g2) > 38 ? { l, r, gap: g1 + g2 } : null; };
+    const outside = side => { const e = side < 0 ? x0 : x1 + 1, a = e + side * d * 0.7, b = e + side * d * 1.5; return mean(Math.min(a, b), Math.max(a, b), cy - half, cy + half); };
+    let hit = null, body = null;
+    if (c === 1 || c === 2) { const s = c === 1 ? -1 : 1; hit = probe(s); if (hit) { const o = outside(-s); body = mean(hit.l, hit.r, cy - half, cy + half); if (o === null || o - body < (c === 1 ? 18 : 30)) hit = null; } }
+    else { const a = probe(-1), b = probe(1); if (a && b) hit = { l: a.l, r: b.r, gap: a.gap + b.gap }; }
+    if (!hit) continue;
+    out.push({ light: "녹적황"[c - 1], x0: Math.min(x0, hit.l), x1: Math.max(x1 + 1, hit.r), y0: cy - d * 0.75, y1: cy + d * 0.75, d, gap: Math.round(hit.gap) });
+  }
+  return out;
 }
 
-// 신호등 박스 안에서 밝고 선명한 점의 색을 센다. 확실하지 않으면 "모름"이다.
-function lightColor(ctx, d, width, height) {
-  const x = Math.floor(d.x0 * width), y = Math.floor(d.y0 * height);
-  const w = Math.ceil((d.x1 - d.x0) * width), h = Math.ceil((d.y1 - d.y0) * height);
-  if (w < 6 || h < 6) return "모름";
-  const px = ctx.getImageData(x, y, w, h).data, count = { "적": 0, "황": 0, "녹": 0 };
-  for (let i = 0; i < px.length; i += 4) {
-    const r = px[i], g = px[i + 1], b = px[i + 2], hi = Math.max(r, g, b), lo = Math.min(r, g, b);
-    if (hi < 150 || (hi - lo) / hi < 0.45) continue;
-    let hue = hi === r ? (g - b) / (hi - lo) : hi === g ? 2 + (b - r) / (hi - lo) : 4 + (r - g) / (hi - lo);
-    hue = (hue * 60 + 360) % 360;
-    if (hue < 20 || hue > 340) count["적"]++;
-    else if (hue < 65) count["황"]++;
-    else if (hue > 100 && hue < 200) count["녹"]++;
-  }
-  const total = count["적"] + count["황"] + count["녹"];
-  const [name, best] = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
-  return total >= Math.max(4, w * h * 0.02) && best / total >= 0.65 ? name : "모름";
+// 등 지름 0.3m, 도로 위 약 5m 높이라는 실제 크기로 걸러 낸다. aim은 소실점, focal은 초점거리 ÷ 화면 너비.
+function plausibleLight(d, W, fullH, aim, focal, cameraHeight) {
+  const z = focal * W * 0.3 / d.d, scale = z / (focal * W);
+  const up = (aim.vy * fullH - (d.y0 + d.y1) / 2) * scale + cameraHeight, side = ((d.x0 + d.x1) / 2 - aim.vx * W) * scale;
+  return up > 3 && up < 8.5 && Math.abs(side) < 14;
 }
+
+// 가까운 자리에서 0.6초 안에 두 번 이상 보인 것만 신호등으로 인정한다.
+class LightKeeper {
+  constructor() { this.items = []; }
+  update(found, now, width) {
+    for (const d of found) {
+      const x = (d.x0 + d.x1) / 2, y = (d.y0 + d.y1) / 2;
+      const old = this.items.find(k => k.seen < now && k.light === d.light && Math.hypot(k.x - x, k.y - y) < Math.max(3 * d.d, width * 0.03) && d.d / k.box.d < 1.8 && k.box.d / d.d < 1.8);
+      if (old) Object.assign(old, { x, y, box: d, seen: now, hits: old.hits + 1 }); else this.items.push({ x, y, box: d, light: d.light, seen: now, hits: 1 });
+    }
+    this.items = this.items.filter(k => now - k.seen <= 0.6);
+    return this.items.filter(k => k.hits >= 3 && now - k.seen <= 0.35).map(k => k.box);
+  }
+}
+
+// 지평선 위쪽을 원본 크기로 잘라 신호등을 찾고, 결과를 화면 비율로 돌려준다.
+function findLights(source, width, height) {
+  const scale = LIGHT_W / width, full = height * scale, y = Math.max(0, Math.min(full, (camera.vy + 0.03) * full) - LIGHT_H);
+  lightInk.fillStyle = "#000"; lightInk.fillRect(0, 0, LIGHT_W, LIGHT_H);
+  lightInk.drawImage(source, 0, y / scale, width, LIGHT_H / scale, 0, 0, LIGHT_W, LIGHT_H);
+  const px = lightInk.getImageData(0, 0, LIGHT_W, LIGHT_H).data;
+  return findKoreanLights(px, LIGHT_W, LIGHT_H)
+    .map(d => ({ ...d, y0: d.y0 + y, y1: d.y1 + y }))
+    .filter(d => plausibleLight(d, LIGHT_W, full, camera, camera.focal, camera.height));
+}
+const toLight = (d, width, height) => { const full = height * LIGHT_W / width;
+  return { kind: "신호등", light: d.light, score: 1, x0: d.x0 / LIGHT_W, x1: d.x1 / LIGHT_W, y0: d.y0 / full, y1: d.y1 / full }; };
 
 // ── 카메라 각도: 길이 만나는 점(소실점)의 위치. 화면을 끌어 맞춘다. ──
 const camera = { vx: 0.5, vy: 0.5, height: 1.2, focal: 0.75 };   // 높이 m, 초점거리 ÷ 화면 너비
@@ -482,7 +528,7 @@ function startRecording() {
     const seconds = (performance.now() - recordStart) / 1000, d = new Date(), two = n => String(n).padStart(2, "0");
     const name = `drive_${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
     const kind = (type || "video/mp4").split(";")[0], video = new Blob(chunks, { type: kind });
-    const head = { version: 1, page: "web-6", engine, seconds: +seconds.toFixed(1), ua: navigator.userAgent,
+    const head = { version: 1, page: "web-8", engine, seconds: +seconds.toFixed(1), ua: navigator.userAgent,
       columns: "t=초, ms=처리시간, v=속도(m/s), c=소실점, lead=앞차 번호, o=[번호,종류,x0,y0,x1,y1,점수], s=[신호·표지판,색,x0,y0,x1,y1,점수]" };
     const text = [head, ...log].map(x => JSON.stringify(x)).join("\n");
     savedFiles = [new File([video], name + (kind === "video/mp4" ? ".mp4" : ".webm"), { type: kind }),
@@ -548,7 +594,8 @@ async function loop() {
   const v = $("video"); const tracker = new Tracker(), picker = new LeadPicker();
   autoAim = true; guideUntil = performance.now() + 6000; redraw = null;
   const opened = performance.now(); let noted = opened; note(0);
-  let signsZoomed = [], signsAt = 0, turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
+  const keeper = new LightKeeper();
+  let lights = [], turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
   while (running) {
     const began = performance.now();
     if (v.readyState >= 2 && v.videoWidth && !document.hidden) {
@@ -562,12 +609,10 @@ async function loop() {
         const now = t / 1000, tracks = tracker.update(items, now).filter(k => k.id && now - k.time <= 0.3);
         const lead = picker.update(tracker.tracks, now, w / h);
         const step = light ? LANE_EVERY * 2 : LANE_EVERY;
-        if (turn % step === 1) { signsZoomed = await findSigns(v, v.videoWidth, v.videoHeight); signsAt = now; }
-        if (now - signsAt > 1) signsZoomed = [];
-        // 가까워서 크게 보이는 신호등은 전체 화면에서도 찾는다. 확대해서 찾은 것과 겹치면 뺀다.
-        const signs = [...signsZoomed, ...items.filter(d => SIGNS.has(d.kind) && d.score >= 0.45
-          && !signsZoomed.some(q => overlap(q, d) > 0.2))];
-        for (const d of signs) if (d.kind === "신호등" && !d.light) d.light = lightColor(shotInk, d, w, h);
+        if (turn % 2 === 0) lights = keeper.update(findLights(v, v.videoWidth, v.videoHeight), now, LIGHT_W);
+        // 모델은 둥근 국내 표지판을 신호등으로 착각하므로 신호등에는 쓰지 않는다.
+        const signs = [...lights.map(k => toLight(k, v.videoWidth, v.videoHeight)),
+          ...items.filter(d => d.kind === "정지 표지판" && d.score >= 0.45)];
         if (laneSession && $("lanes").checked && turn % step === 0) await findLanes(shot);
         turn++;
         if (!running) break;
@@ -625,10 +670,9 @@ $("file").onchange = async e => {
     const w = img.naturalWidth, h = img.naturalHeight, t = performance.now();
     const items = (await detect(img, w, h)).filter(d => d.score >= 0.4);
     shot.width = w; shot.height = h; shotInk.drawImage(img, 0, 0, w, h);
-    for (const d of items) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
     if (laneSession && $("lanes").checked) await findLanes(img);
-    const near = await findSigns(img, w, h);
-    items.splice(0, items.length, ...items.filter(d => !near.some(q => overlap(q, d) > 0.2)), ...near);
+    const lights = findLights(img, w, h).map(d => toLight(d, w, h));
+    items.splice(0, items.length, ...items.filter(d => d.kind !== "신호등"), ...lights);
     show("start", false); show("photo", true); show("info", true); show("stop", true);
     guideUntil = performance.now() + 6000;
     redraw = () => draw(items, w, h);
