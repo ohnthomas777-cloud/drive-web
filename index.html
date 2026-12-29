@@ -19,7 +19,12 @@
   #info { right: max(12px, env(safe-area-inset-right)); top: max(12px, env(safe-area-inset-top));
     font-size: 13px; text-align: right; white-space: pre-line; font-variant-numeric: tabular-nums; }
   #error { left: 50%; bottom: 76px; transform: translateX(-50%); background: #a33; width: max-content; max-width: 86vw; }
-  #stop { position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%); }
+  #controls { position: fixed; left: 0; right: 0; bottom: max(16px, env(safe-area-inset-bottom)); display: flex; gap: 12px;
+    justify-content: center; pointer-events: none; }
+  #controls button { pointer-events: auto; font-variant-numeric: tabular-nums; }
+  #record.on { background: #b3261e; }
+  #saved, #error { z-index: 10; }
+  #saved { left: 50%; top: 50%; transform: translate(-50%, -50%); background: #222; padding: 18px; width: min(86vw, 420px); }
   button, label.button { font-family: inherit; font-size: 18px; font-weight: 600; line-height: 1; color: #fff; background: #444; border: 0;
     border-radius: 999px; padding: 16px 26px; display: inline-block; }
   #go { background: #1f7a43; }
@@ -40,12 +45,16 @@
 <div class="panel" id="speed" hidden><div id="kmh">--</div>km/h</div>
 <div class="panel" id="info" hidden></div>
 <div class="panel" id="error" role="alert" hidden></div>
-<button id="stop" hidden>멈춤</button>
+<div id="controls"><button id="record" hidden>녹화</button><button id="stop" hidden>멈춤</button></div>
+<div class="panel" id="saved" hidden>
+  <p id="savedText"></p>
+  <div class="actions"><button id="share">저장·공유</button><button id="discard">지우기</button></div>
+</div>
 <div id="start"><div>
   <h1>주행 인식 시험판</h1>
   <p>차량, 보행자, 자전거, 오토바이, 신호등, 정지 표지판을 박스로, 차선은 노란색, 도로는 초록색으로 표시합니다. 경고 기능은 없습니다. 운전 판단에 쓰지 말고, 거치와 조작은 정차 중에 하세요.</p>
   <p>차선과 도로 표시, 신호등 색은 시험용이라 자주 틀릴 수 있습니다.</p>
-  <p>카메라 영상, 사진, 위치는 이 기기 안에서만 처리하며 저장하거나 보내지 않습니다.</p>
+  <p>카메라 영상, 사진, 위치는 이 기기 안에서만 처리합니다. 녹화를 눌렀을 때만 영상과 인식 기록이 만들어지고, 직접 저장하거나 공유하기 전에는 어디로도 가지 않습니다.</p>
   <p id="status">인식 모델을 내려받는 중입니다. (약 12MB)</p>
   <p><label><input id="lanes" type="checkbox" checked> 차선·도로 표시 (끄면 더 빠름)</label></p>
   <p><label><input id="solid" type="checkbox" checked> 차량을 3D 박스로 표시</label></p>
@@ -70,6 +79,10 @@ const ink = input.getContext("2d", { willReadFrequently: true });
 const shot = document.createElement("canvas");
 const shotInk = shot.getContext("2d", { alpha: false });
 const tensorData = new Float32Array(3 * W * H);
+const SIGNS = new Set(["신호등", "정지 표지판"]);
+const zoomCanvas = document.createElement("canvas");
+zoomCanvas.width = W; zoomCanvas.height = H;
+const zoomInk = zoomCanvas.getContext("2d", { willReadFrequently: true });
 const laneInput = document.createElement("canvas");
 laneInput.width = LW; laneInput.height = LH;
 const laneInk = laneInput.getContext("2d", { willReadFrequently: true });
@@ -78,7 +91,7 @@ const mask = document.createElement("canvas");
 mask.width = MW; mask.height = MH;
 const maskInk = mask.getContext("2d"), maskImage = maskInk.createImageData(MW, MH);
 let laneSession = null, hasMask = false;
-let session, engine = "", inferMs = 0, stream = null, running = false, wake = null, watch = null, lastFix = 0;
+let session, engine = "", inferMs = 0, stream = null, running = false, wake = null, watch = null, lastFix = 0, lastSpeed = null;
 
 function fail(text) { $("error").textContent = text; show("error", !!text); }
 
@@ -151,6 +164,18 @@ async function findLanes(source) {
   }
   autoCamera(vanishing(i => v[m + i] > 0, MW, MH), hasMask ? 0.2 : 1);
   maskInk.putImageData(image, 0, 0); hasMask = true;
+}
+
+// 신호등은 작아서 전체 화면에서는 안 보인다. 소실점 위쪽만 원본 크기로 잘라 따로 찾는다.
+async function findSigns(source, width, height) {
+  const w = width * 0.4, h = Math.min(height, w * H / W);
+  const x = Math.min(width - w, Math.max(0, camera.vx * width - w / 2));
+  const y = Math.min(height - h, Math.max(0, (camera.vy + 0.05) * height - h));
+  zoomInk.drawImage(source, x, y, w, h, 0, 0, W, W * h / w);
+  const found = (await detect(zoomCanvas, W, H)).filter(d => SIGNS.has(d.kind) && d.score >= 0.25);
+  return found.map(d => ({
+    kind: d.kind, score: d.score, light: d.kind === "신호등" ? lightColor(zoomInk, d, W, H) : undefined,
+    x0: (x + d.x0 * w) / width, x1: (x + d.x1 * w) / width, y0: (y + d.y0 * h) / height, y1: (y + d.y1 * h) / height }));
 }
 
 // 신호등 박스 안에서 밝고 선명한 점의 색을 센다. 확실하지 않으면 "모름"이다.
@@ -425,11 +450,11 @@ async function start() {
   fail(""); $("go").disabled = true;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false,
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30 } } });
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
     stream.getVideoTracks()[0].onended = () => { if (running) { stop(); fail("카메라가 중단됐습니다. 다시 시작하세요."); } };
     $("video").srcObject = stream; await $("video").play();
     running = true;
-    show("start", false); show("photo", false); show("video", true); show("speed", true); show("info", true); show("stop", true);
+    show("start", false); show("photo", false); show("video", true); show("speed", true); show("info", true); show("stop", true); show("record", true);
     startSpeed(); keepAwake(); loop();
   } catch (e) {
     stop();
@@ -437,6 +462,74 @@ async function start() {
   }
   $("go").disabled = false;
 }
+
+// ── 분석용 녹화: 원본 영상과, 같은 시각의 인식 기록(txt)을 따로 만든다. ──
+const RECORD_SECONDS = 60;
+let recorder = null, recordStart = 0, log = [], savedFiles = null, recordTimer = 0;
+
+function startRecording() {
+  if (!window.MediaRecorder) return fail("이 브라우저는 녹화를 지원하지 않습니다.");
+  const type = ["video/mp4", "video/webm"].find(t => MediaRecorder.isTypeSupported(t));
+  const chunks = [];
+  try { recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 2_500_000 }); }
+  catch (e) { recorder = null; return fail("녹화를 시작할 수 없습니다: " + e.message); }
+  log = []; savedFiles = null; show("saved", false);
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstart = () => { recordStart = performance.now(); };
+  recorder.onerror = () => { fail("녹화 중 오류가 났습니다."); stopRecording(); };
+  recorder.onstop = () => {
+    clearInterval(recordTimer);
+    const seconds = (performance.now() - recordStart) / 1000, d = new Date(), two = n => String(n).padStart(2, "0");
+    const name = `drive_${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
+    const kind = (type || "video/mp4").split(";")[0], video = new Blob(chunks, { type: kind });
+    const head = { version: 1, page: "web-6", engine, seconds: +seconds.toFixed(1), ua: navigator.userAgent,
+      columns: "t=초, ms=처리시간, v=속도(m/s), c=소실점, lead=앞차 번호, o=[번호,종류,x0,y0,x1,y1,점수], s=[신호·표지판,색,x0,y0,x1,y1,점수]" };
+    const text = [head, ...log].map(x => JSON.stringify(x)).join("\n");
+    savedFiles = [new File([video], name + (kind === "video/mp4" ? ".mp4" : ".webm"), { type: kind }),
+      new File([text], name + ".txt", { type: "text/plain" })];
+    $("savedText").textContent = `${Math.round(seconds)}초 녹화했습니다. (${(video.size / 1e6).toFixed(1)}MB) 영상과 기록 두 파일을 '파일에 저장'한 뒤 함께 보내 주세요. 얼굴과 번호판이 찍혔을 수 있습니다.`;
+    show("saved", true);
+    recorder = null; $("record").classList.remove("on"); $("record").textContent = "녹화";
+  };
+  recorder.start(1000);
+  $("record").classList.add("on"); $("record").textContent = "● 0초";
+  const began = performance.now();
+  recordTimer = setInterval(() => {
+    const sec = Math.floor((performance.now() - began) / 1000);
+    $("record").textContent = `● ${sec}초`;
+    if (sec >= RECORD_SECONDS) stopRecording();
+  }, 500);
+}
+
+function stopRecording() {
+  clearInterval(recordTimer);
+  if (recorder && recorder.state !== "inactive") recorder.stop();
+}
+
+function logFrame(at, ms, tracks, signs, lead) {
+  if (!recorder || !recordStart || recorder.state !== "recording") return;
+  const n = v => +v.toFixed(4), box = b => [n(b.x0), n(b.y0), n(b.x1), n(b.y1)];
+  log.push({ t: +((at - recordStart) / 1000).toFixed(3), ms: Math.round(ms), v: lastSpeed === null ? null : n(lastSpeed),
+    c: [n(camera.vx), n(camera.vy)], lead,
+    o: tracks.map(k => [k.id, k.kind, ...box(k.box), n(k.score)]),
+    s: signs.map(k => [k.kind, k.light || "", ...box(k), n(k.score)]) });
+}
+
+async function shareRecording() {
+  if (!savedFiles) return;
+  if (navigator.canShare?.({ files: savedFiles })) {
+    try { await navigator.share({ files: savedFiles }); return; }
+    catch (e) { if (e.name === "AbortError") return; }
+  }
+  for (const file of savedFiles) {
+    const a = document.createElement("a"), url = URL.createObjectURL(file);
+    a.href = url; a.download = file.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+}
+$("record").onclick = () => recorder ? stopRecording() : startRecording();
+$("share").onclick = shareRecording;
+$("discard").onclick = () => { savedFiles = null; log = []; show("saved", false); };
 
 let light = false;                           // 지난번에 비정상 종료됐으면 가벼운 설정으로 시작한다.
 // 정상 종료 표시 없이 페이지가 다시 열렸다면, 지난번에 얼마나 버텼는지 알려 준다.
@@ -455,7 +548,7 @@ async function loop() {
   const v = $("video"); const tracker = new Tracker(), picker = new LeadPicker();
   autoAim = true; guideUntil = performance.now() + 6000; redraw = null;
   const opened = performance.now(); let noted = opened; note(0);
-  let turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
+  let signsZoomed = [], signsAt = 0, turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
   while (running) {
     const began = performance.now();
     if (v.readyState >= 2 && v.videoWidth && !document.hidden) {
@@ -468,11 +561,18 @@ async function loop() {
         const items = await detect(shot, w, h);
         const now = t / 1000, tracks = tracker.update(items, now).filter(k => k.id && now - k.time <= 0.3);
         const lead = picker.update(tracker.tracks, now, w / h);
-        const signs = items.filter(d => !GROUP[d.kind] && d.score >= 0.3);
-        for (const d of signs) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
-        if (laneSession && $("lanes").checked && turn++ % (light ? LANE_EVERY * 2 : LANE_EVERY) === 0) await findLanes(shot);
+        const step = light ? LANE_EVERY * 2 : LANE_EVERY;
+        if (turn % step === 1) { signsZoomed = await findSigns(v, v.videoWidth, v.videoHeight); signsAt = now; }
+        if (now - signsAt > 1) signsZoomed = [];
+        // 가까워서 크게 보이는 신호등은 전체 화면에서도 찾는다. 확대해서 찾은 것과 겹치면 뺀다.
+        const signs = [...signsZoomed, ...items.filter(d => SIGNS.has(d.kind) && d.score >= 0.45
+          && !signsZoomed.some(q => overlap(q, d) > 0.2))];
+        for (const d of signs) if (d.kind === "신호등" && !d.light) d.light = lightColor(shotInk, d, w, h);
+        if (laneSession && $("lanes").checked && turn % step === 0) await findLanes(shot);
+        turn++;
         if (!running) break;
         draw([...tracks, ...signs], w, h, shot, lead);
+        logFrame(t, performance.now() - t, tracks, signs, lead);
         summary = `앞차 바뀜 ${picker.switches} · 끊김 ${picker.drops}`;
       } catch (e) { stop(); fail("인식 중 오류가 났습니다: " + e.message); break; }
       const ms = performance.now() - t; count++; sum += ms; inferSum += inferMs; worst = Math.max(worst, ms);
@@ -483,7 +583,7 @@ async function loop() {
       $("info").textContent = count ? `초당 ${(count * 1000 / (now - since)).toFixed(1)}회 · ${Math.round(sum / count)}ms (추론 ${Math.round(inferSum / count)}, 최대 ${Math.round(worst)}) · ${engine}\n${summary}` : "대기 중";
       count = sum = inferSum = worst = 0; since = now;
     }
-    if (now - lastFix > 3000) $("kmh").textContent = "--";
+    if (now - lastFix > 3000) { $("kmh").textContent = "--"; lastSpeed = null; }
     // 발열을 줄이려고 초당 12회(가벼운 설정은 8회)를 넘지 않게 쉰다.
     await new Promise(done => setTimeout(done, Math.max(4, (light ? 125 : 83) - (performance.now() - began))));
   }
@@ -494,7 +594,7 @@ function startSpeed() {
   watch = navigator.geolocation.watchPosition(p => {
     const s = p.coords.speed;
     if (s === null || !(s >= 0)) return;
-    lastFix = performance.now(); $("kmh").textContent = s < 0.5 ? 0 : Math.round(s * 3.6);
+    lastFix = performance.now(); lastSpeed = s; $("kmh").textContent = s < 0.5 ? 0 : Math.round(s * 3.6);
   }, () => {}, { enableHighAccuracy: true, maximumAge: 0 });
 }
 
@@ -504,12 +604,13 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function stop() {
+  stopRecording();
   running = false; hasMask = false;
   stream?.getTracks().forEach(t => t.stop()); stream = null; $("video").srcObject = null;
   if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null;
   wake?.release().catch(() => {}); wake = null;
   note(null); redraw = null; view = null; draw([], 0, 0);
-  for (const id of ["video", "photo", "speed", "info", "stop"]) show(id, false);
+  for (const id of ["video", "photo", "speed", "info", "stop", "record"]) show(id, false);
   show("start", true);
 }
 
@@ -526,6 +627,8 @@ $("file").onchange = async e => {
     shot.width = w; shot.height = h; shotInk.drawImage(img, 0, 0, w, h);
     for (const d of items) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
     if (laneSession && $("lanes").checked) await findLanes(img);
+    const near = await findSigns(img, w, h);
+    items.splice(0, items.length, ...items.filter(d => !near.some(q => overlap(q, d) > 0.2)), ...near);
     show("start", false); show("photo", true); show("info", true); show("stop", true);
     guideUntil = performance.now() + 6000;
     redraw = () => draw(items, w, h);
