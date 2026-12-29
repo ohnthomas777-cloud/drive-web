@@ -17,7 +17,7 @@
   #speed { left: max(12px, env(safe-area-inset-left)); top: max(12px, env(safe-area-inset-top)); text-align: center; }
   #kmh { font-size: 52px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
   #info { right: max(12px, env(safe-area-inset-right)); top: max(12px, env(safe-area-inset-top));
-    font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
+    font-size: 13px; text-align: right; white-space: pre-line; font-variant-numeric: tabular-nums; }
   #error { left: 50%; bottom: 76px; transform: translateX(-50%); background: #a33; width: max-content; max-width: 86vw; }
   #stop { position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%); }
   button, label.button { font-family: inherit; font-size: 18px; font-weight: 600; line-height: 1; color: #fff; background: #444; border: 0;
@@ -28,7 +28,8 @@
   #start div { margin: auto; padding: 24px; max-width: 520px; }
   h1 { font-size: 24px; margin: 0 0 12px; }
   p { line-height: 1.55; color: #ccc; margin: 0 0 14px; }
-  #lanes { width: 22px; height: 22px; vertical-align: middle; }
+  #overlay { touch-action: none; }
+  #lanes, #solid { width: 22px; height: 22px; vertical-align: middle; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; }
 </style>
 </head>
@@ -47,6 +48,8 @@
   <p>카메라 영상, 사진, 위치는 이 기기 안에서만 처리하며 저장하거나 보내지 않습니다.</p>
   <p id="status">인식 모델을 내려받는 중입니다. (약 12MB)</p>
   <p><label><input id="lanes" type="checkbox" checked> 차선·도로 표시 (끄면 더 빠름)</label></p>
+  <p><label><input id="solid" type="checkbox" checked> 차량을 3D 박스로 표시</label></p>
+  <p>파란 선의 꼭짓점은 길이 멀리서 만나는 점입니다. 차선이 보이면 자동으로 맞추고, 틀리면 화면을 손가락으로 끌어 맞추세요.</p>
   <div class="actions">
     <button id="go" disabled>카메라 시작</button>
     <label class="button">사진으로 시험<input id="file" type="file" accept="image/*" hidden disabled></label>
@@ -55,7 +58,7 @@
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
 <script>
 "use strict";
-const W = 512, H = 320, VALUES = 13, MIN_SCORE = 0.4, MAX_OVERLAP = 0.5;
+const W = 512, H = 320, VALUES = 13, MIN_SCORE = 0.1, MAX_OVERLAP = 0.5;
 const KINDS = ["보행자", "자전거", "차량", "오토바이", "차량", "차량", "신호등", "정지 표지판"];
 const LW = 448, LH = 256, MW = LW / 2, MH = LH / 2, LANE_EVERY = 3;
 const $ = id => document.getElementById(id);
@@ -139,6 +142,7 @@ async function findLanes(source) {
     const color = v[m + i] > 0 ? [255, 220, 60, 220] : v[i] > 0 ? [60, 170, 120, 90] : null;
     if (color) image.data.set(color, i * 4);
   }
+  autoCamera(vanishing(i => v[m + i] > 0, MW, MH), hasMask ? 0.2 : 1);
   maskInk.putImageData(image, 0, 0); hasMask = true;
 }
 
@@ -160,6 +164,157 @@ function lightColor(ctx, d, width, height) {
   const total = count["적"] + count["황"] + count["녹"];
   const [name, best] = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
   return total >= Math.max(4, w * h * 0.02) && best / total >= 0.65 ? name : "모름";
+}
+
+// ── 카메라 각도: 길이 만나는 점(소실점)의 위치. 화면을 끌어 맞춘다. ──
+const camera = { vx: 0.5, vy: 0.5, height: 1.2, focal: 0.75 };   // 높이 m, 초점거리 ÷ 화면 너비
+let autoAim = true;                          // 손으로 맞추면 꺼진다.
+
+// 차선 그림(on[i]가 참이면 차선)에서 좌우 차선이 만나는 점을 찾는다. 못 찾으면 null.
+function vanishing(on, width, height) {
+  const seen = new Uint8Array(width * height), lines = [];
+  for (let start = 0; start < seen.length; start++) {
+    if (seen[start] || !on(start)) continue;
+    let n = 0, sx = 0, sy = 0, sxy = 0, syy = 0, low = height, high = 0;
+    const stack = [start]; seen[start] = 1;
+    while (stack.length) {
+      const i = stack.pop(), x = i % width, y = (i - x) / width;
+      n++; sx += x; sy += y; sxy += x * y; syy += y * y; low = Math.min(low, y); high = Math.max(high, y);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const u = x + dx, v = y + dy, k = v * width + u;
+        if (u < 0 || v < 0 || u >= width || v >= height || seen[k] || !on(k)) continue;
+        seen[k] = 1; stack.push(k);
+      }
+    }
+    const spread = n * syy - sy * sy;
+    if (n < 25 || high - low < height * 0.08 || spread <= 0) continue;
+    const slope = (n * sxy - sx * sy) / spread;            // y가 1 늘 때 x의 변화
+    lines.push({ slope, base: (sx - slope * sy) / n });
+  }
+  // 화면 맨 아래에서 가운데에 가장 가까운 왼쪽 선과 오른쪽 선이 내 차로다.
+  const bottom = l => l.slope * height + l.base, middle = width / 2;
+  const leftLine = lines.filter(l => l.slope < -0.15 && bottom(l) < middle).sort((a, b) => bottom(b) - bottom(a))[0];
+  const rightLine = lines.filter(l => l.slope > 0.15 && bottom(l) > middle).sort((a, b) => bottom(a) - bottom(b))[0];
+  if (!leftLine || !rightLine) return null;
+  const y = (rightLine.base - leftLine.base) / (leftLine.slope - rightLine.slope);
+  const vx = (leftLine.slope * y + leftLine.base) / width, vy = y / height;
+  return vx > 0.2 && vx < 0.8 && vy > 0.2 && vy < 0.8 ? { vx, vy } : null;
+}
+
+function autoCamera(point, weight) {
+  if (!autoAim || !point) return;
+  camera.vx += (point.vx - camera.vx) * weight; camera.vy += (point.vy - camera.vy) * weight;
+}
+
+// 화면의 도로 위 점을 실제 위치로 바꾼다. z는 앞쪽 거리, x는 오른쪽 거리(m).
+function ground(x, y, aspect) {
+  const down = (y - camera.vy) / aspect;
+  if (down < 0.004) return null;
+  return { z: camera.focal * camera.height / down, x: (x - camera.vx) * camera.height / down };
+}
+
+// ── 추적: 같은 물체에 같은 번호를 붙인다. (ByteTrack 방식) ──
+const GROUP = { "차량": "v", "보행자": "p", "자전거": "w", "오토바이": "w" };
+class Tracker {
+  constructor() { this.tracks = []; this.next = 1; }
+  update(items, now) {
+    const objects = items.filter(d => GROUP[d.kind]);
+    for (const t of this.tracks) {
+      const dt = Math.min(0.5, now - t.time);
+      t.guess = t.state.map((v, i) => v + t.speed[i] * dt); t.box = toBox(t.guess); t.hit = false;
+    }
+    const strong = objects.filter(d => d.score >= 0.4), weak = objects.filter(d => d.score < 0.4);
+    const left = this.match(strong, 0.25, now);
+    // 점수가 낮은 박스는 이미 따라가던 물체를 이을 때만 쓴다.
+    this.match(weak, 0.4, now);
+    for (const d of left) {
+      if (this.tracks.some(t => t.hit && GROUP[t.kind] === GROUP[d.kind] && overlap(t.box, d) > 0.5)) continue;
+      const state = fromBox(d);
+      this.tracks.push({ id: 0, kind: d.kind, score: d.score, state, speed: [0, 0, 0, 0], box: toBox(state), time: now, hits: 1, hit: true });
+    }
+    this.tracks = this.tracks.filter(t => t.hit || (t.id && now - t.time <= 1));
+    for (const t of this.tracks) if (!t.id && t.hits >= 3) t.id = this.next++;
+    return this.tracks;
+  }
+  match(items, least, now) {
+    const pairs = [];
+    items.forEach((d, i) => this.tracks.forEach(t => {
+      if (t.hit || GROUP[t.kind] !== GROUP[d.kind]) return;
+      const o = overlap(t.box, d);
+      if (o >= least) pairs.push({ o, i, t });
+    }));
+    pairs.sort((a, b) => b.o - a.o);
+    const used = new Set();
+    for (const { i, t } of pairs) {
+      if (used.has(i) || t.hit) continue;
+      used.add(i); const d = items[i], z = fromBox(d), dt = Math.max(0.01, now - t.time);
+      const a = [0.7, 0.7, 0.5, 0.5], b = [0.3, 0.3, 0.1, 0.1];
+      z.forEach((v, k) => {
+        const miss = v - t.guess[k];
+        t.state[k] = t.guess[k] + a[k] * miss; t.speed[k] += b[k] * miss / dt;
+      });
+      t.box = toBox(t.state); t.time = now; t.hits++; t.hit = true; t.score = d.score; t.kind = d.kind;
+    }
+    return items.filter((_, i) => !used.has(i));
+  }
+}
+const fromBox = d => [(d.x0 + d.x1) / 2, (d.y0 + d.y1) / 2, d.x1 - d.x0, d.y1 - d.y0];
+const toBox = ([x, y, w, h]) => { w = Math.max(w, 0.002); h = Math.max(h, 0.002);
+  return { x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }; };
+
+// ── 앞차 판별: 내 차로 폭의 사다리꼴 안에서 가장 가까운 차 ──
+class LeadPicker {
+  constructor() { this.id = null; this.pending = null; this.since = 0; this.seen = 0; this.switches = 0; this.drops = 0; }
+  // curve: 길이 휘는 정도(1/m, 왼쪽이 +). 회전 중에 사다리꼴을 휘게 한다.
+  update(tracks, now, aspect, curve = 0) {
+    const inside = (t, half) => {
+      const g = ground((t.box.x0 + t.box.x1) / 2, Math.min(1, t.box.y1), aspect);
+      if (!g || g.z > 150) return false;
+      // 카메라보다 한참 낮은 것은 차가 아니라 내 차의 보닛이나 대시보드다.
+      if (t.box.y0 > camera.vy + 0.25 * (t.box.y1 - t.box.y0)) return false;
+      return Math.abs(g.x + curve * g.z * g.z / 2) < half;
+    };
+    const cars = tracks.filter(t => t.id && t.kind === "차량" && now - t.time <= 0.3);
+    const near = list => list.sort((a, b) => b.box.y1 - a.box.y1)[0];
+    const current = cars.find(t => t.id === this.id && inside(t, 1.9));
+    if (current) this.seen = now;
+    const best = near(cars.filter(t => inside(t, t.id === this.id ? 1.9 : 1.5)));
+    if (this.id !== null && !current && now - this.seen > 0.5) { this.id = null; this.drops++; }
+    if (!best || best.id === this.id) { this.pending = null; return this.id; }
+    if (this.id === null) { this.id = best.id; this.seen = now; this.pending = null; return this.id; }
+    // 잠깐 겹친 옆 차로 바뀌지 않도록 0.25초 이상 이어질 때만 바꾼다.
+    if (this.pending !== best.id) { this.pending = best.id; this.since = now; }
+    else if (now - this.since >= 0.25) { this.id = best.id; this.seen = now; this.pending = null; this.switches++; }
+    return this.id;
+  }
+}
+
+// ── 3D 박스: 차가 길과 나란하다고 보고, 2D 박스 안에 꼭 맞는 직육면체를 만든다. ──
+// near는 카메라에 가까운 면, far는 먼 면이다. 먼 면은 소실점 쪽으로 줄어든다.
+function cuboid(box, aspect) {
+  const { vx, vy } = camera, g = ground((box.x0 + box.x1) / 2, Math.min(1, box.y1), aspect);
+  if (!g || box.y1 > 0.995 || box.y0 > vy + 0.25 * (box.y1 - box.y0)) return null;
+  const width = box.x1 - box.x0, face = Math.min(width, camera.focal * 1.85 / g.z);
+  let x0 = box.x0, x1 = box.x1, scale = g.z / (g.z + 4.5);
+  const side = box.x0 > vx ? 1 : box.x1 < vx ? -1 : 0;     // 오른쪽 차, 왼쪽 차, 정면 차
+  const cut = side < 0 ? box.x0 < 0.005 : side > 0 && box.x1 > 0.995;
+  if (cut) {
+    // 화면 끝에서 잘린 차: 보이는 안쪽 모서리를 기준으로 바깥쪽은 화면 밖까지 그린다.
+    if (side < 0) { x1 = vx + (box.x1 - vx) / scale; x0 = x1 - camera.focal * 1.85 / g.z; }
+    else { x0 = vx + (box.x0 - vx) / scale; x1 = x0 + camera.focal * 1.85 / g.z; }
+  } else if (side) {
+    const outer = side > 0 ? box.x1 : box.x0, edge = side > 0 ? box.x0 : box.x1;
+    // 차폭으로 안쪽 모서리를 정하고, 나온 길이가 이상하면 길이를 4.5m로 보고 다시 맞춘다.
+    let inner = outer - side * face;
+    const s = (edge - vx) / (inner - vx), length = g.z * (1 / s - 1);
+    if (length >= 1.5 && length <= 14) scale = s; else inner = vx + (edge - vx) / scale;
+    if ((outer - inner) * side < width * 0.25) return null;       // 옆으로 선 차 등은 2D로 그린다.
+    if (side > 0) x0 = inner; else x1 = inner;
+  }
+  const top = box.y0 < vy ? box.y0 : vy + (box.y0 - vy) / scale;
+  const toFar = (x, y) => [vx + (x - vx) * scale, vy + (y - vy) * scale];
+  const near = [[x0, top], [x1, top], [x1, box.y1], [x0, box.y1]];
+  return { near, far: near.map(p => toFar(...p)) };
 }
 
 // 비율을 유지해 왼쪽 위에 붙이고 남는 곳은 회색으로 채운다. 채널은 BGR 순서다.
@@ -204,24 +359,56 @@ function overlap(a, b) {
   return w * h / (area(a) + area(b) - w * h);
 }
 
-function draw(items, width, height, picture) {
+let guideUntil = 0;
+function draw(items, width, height, picture, leadId = null) {
   const c = $("overlay"), r = window.devicePixelRatio || 1, sw = c.clientWidth, sh = c.clientHeight;
   c.width = sw * r; c.height = sh * r;
   const g = c.getContext("2d"); g.scale(r, r);
   if (!width) return;
   const f = Math.min(sw / width, sh / height), vw = width * f, vh = height * f, ox = (sw - vw) / 2, oy = (sh - vh) / 2;
+  view = { ox, oy, vw, vh };
+  const line = points => { g.beginPath(); points.forEach(([x, y], i) => g[i ? "lineTo" : "moveTo"](ox + x * vw, oy + y * vh)); g.stroke(); };
   if (picture) g.drawImage(picture, ox, oy, vw, vh);
   if (hasMask) g.drawImage(mask, ox, oy, vw, vh);
-  g.lineWidth = 2; g.strokeStyle = "#ddd"; g.font = "600 13px -apple-system, sans-serif";
+  g.save(); g.beginPath(); g.rect(ox, oy, vw, vh); g.clip();
+  g.font = "600 13px -apple-system, sans-serif"; g.lineJoin = "round";
   for (const d of items) {
-    const x = ox + d.x0 * vw, y = oy + d.y0 * vh, t = d.light ? `신호 ${d.light}` : `${d.kind} ${Math.round(d.score * 100)}`;
-    g.strokeRect(x, y, (d.x1 - d.x0) * vw, (d.y1 - d.y0) * vh);
-    if (!d.light && d.x1 - d.x0 < 0.07) continue;           // 먼 차는 이름이 겹치므로 박스만 그린다.
-    const ty = Math.max(18, y);
-    g.fillStyle = "rgba(0,0,0,.6)"; g.fillRect(x, ty - 18, g.measureText(t).width + 8, 18);
-    g.fillStyle = "#fff"; g.fillText(t, x + 4, ty - 5);
+    const b = d.box || d, lead = d.id && d.id === leadId, w = b.x1 - b.x0;
+    g.strokeStyle = lead ? "#fff" : "#cfcfcf"; g.lineWidth = lead ? 3.5 : 1.5;
+    const solid = $("solid").checked && d.kind === "차량" && w > 0.03 ? cuboid(b, width / height) : null;
+    if (solid) {
+      const { near, far } = solid;
+      g.fillStyle = lead ? "rgba(255,255,255,.22)" : "rgba(255,255,255,.1)";
+      g.beginPath(); near.forEach(([x, y], i) => g[i ? "lineTo" : "moveTo"](ox + x * vw, oy + y * vh)); g.fill();
+      line([...far, far[0]]); near.forEach((p, i) => line([p, far[i]])); line([...near, near[0]]);
+    } else line([[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1], [b.x0, b.y0]]);
+    if (!d.light && !lead && w < 0.07) continue;           // 먼 차는 이름이 겹치므로 박스만 그린다.
+    const t = d.light ? `신호 ${d.light}` : lead ? `앞차 ${d.id}` : d.id ? `${d.kind} ${d.id}` : `${d.kind} ${Math.round(d.score * 100)}`;
+    const x = ox + Math.max(0, b.x0) * vw, y = Math.max(oy + 18, oy + b.y0 * vh);
+    g.fillStyle = "rgba(0,0,0,.6)"; g.fillRect(x, y - 18, g.measureText(t).width + 8, 18);
+    g.fillStyle = "#fff"; g.fillText(t, x + 4, y - 5);
   }
+  if (performance.now() < guideUntil) {
+    const { vx, vy } = camera;
+    const edge = side => [vx + side * 1.5 / camera.height * (1 - vy) / (width / height), 1];
+    g.strokeStyle = "#7cf"; g.lineWidth = 2;
+    line([[0, vy], [1, vy]]); line([edge(-1), [vx, vy], edge(1)]);
+  }
+  g.restore();
 }
+
+// 화면을 끌면 지평선과 길의 중심을 맞춘다. 정차 중에만 조작한다.
+let view = null;
+function aim(e) {
+  if (!view || (!e.buttons && e.type !== "pointerdown")) return;
+  camera.vx = Math.min(0.8, Math.max(0.2, (e.clientX - view.ox) / view.vw));
+  camera.vy = Math.min(0.8, Math.max(0.2, (e.clientY - view.oy) / view.vh));
+  autoAim = false; guideUntil = performance.now() + 3000;
+  redraw?.();
+}
+let redraw = null;
+$("overlay").addEventListener("pointerdown", aim);
+$("overlay").addEventListener("pointermove", aim);
 
 async function start() {
   fail(""); $("go").disabled = true;
@@ -241,7 +428,9 @@ async function start() {
 }
 
 async function loop() {
-  const v = $("video"); let turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, since = performance.now();
+  const v = $("video"); const tracker = new Tracker(), picker = new LeadPicker();
+  autoAim = true; guideUntil = performance.now() + 6000; redraw = null;
+  let turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
   while (running) {
     if (v.readyState >= 2 && v.videoWidth && !document.hidden) {
       const t = performance.now(), w = v.videoWidth, h = v.videoHeight;
@@ -249,16 +438,20 @@ async function loop() {
         if (shot.width !== w || shot.height !== h) { shot.width = w; shot.height = h; }
         shotInk.drawImage(v, 0, 0, w, h);
         const items = await detect(shot, w, h);
-        for (const d of items) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
+        const now = t / 1000, tracks = tracker.update(items, now).filter(k => k.id && now - k.time <= 0.3);
+        const lead = picker.update(tracker.tracks, now, w / h);
+        const signs = items.filter(d => !GROUP[d.kind] && d.score >= 0.3);
+        for (const d of signs) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
         if (laneSession && $("lanes").checked && turn++ % LANE_EVERY === 0) await findLanes(shot);
         if (!running) break;
-        draw(items, w, h, shot);
+        draw([...tracks, ...signs], w, h, shot, lead);
+        summary = `앞차 바뀜 ${picker.switches} · 끊김 ${picker.drops}`;
       } catch (e) { stop(); fail("인식 중 오류가 났습니다: " + e.message); break; }
       const ms = performance.now() - t; count++; sum += ms; inferSum += inferMs; worst = Math.max(worst, ms);
     }
     const now = performance.now();
     if (now - since >= 1000) {
-      $("info").textContent = count ? `초당 ${(count * 1000 / (now - since)).toFixed(1)}회 · ${Math.round(sum / count)}ms (추론 ${Math.round(inferSum / count)}, 최대 ${Math.round(worst)}) · ${engine}` : "대기 중";
+      $("info").textContent = count ? `초당 ${(count * 1000 / (now - since)).toFixed(1)}회 · ${Math.round(sum / count)}ms (추론 ${Math.round(inferSum / count)}, 최대 ${Math.round(worst)}) · ${engine}\n${summary}` : "대기 중";
       count = sum = inferSum = worst = 0; since = now;
     }
     if (now - lastFix > 3000) $("kmh").textContent = "--";
@@ -285,7 +478,7 @@ function stop() {
   stream?.getTracks().forEach(t => t.stop()); stream = null; $("video").srcObject = null;
   if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null;
   wake?.release().catch(() => {}); wake = null;
-  draw([], 0, 0);
+  redraw = null; view = null; draw([], 0, 0);
   for (const id of ["video", "photo", "speed", "info", "stop"]) show(id, false);
   show("start", true);
 }
@@ -299,12 +492,14 @@ $("file").onchange = async e => {
   try {
     img.src = url; await img.decode();
     const w = img.naturalWidth, h = img.naturalHeight, t = performance.now();
-    const items = await detect(img, w, h);
+    const items = (await detect(img, w, h)).filter(d => d.score >= 0.4);
     shot.width = w; shot.height = h; shotInk.drawImage(img, 0, 0, w, h);
     for (const d of items) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
     if (laneSession && $("lanes").checked) await findLanes(img);
     show("start", false); show("photo", true); show("info", true); show("stop", true);
-    draw(items, w, h);
+    guideUntil = performance.now() + 6000;
+    redraw = () => draw(items, w, h);
+    redraw();
     $("info").textContent = `${items.length}개 · ${Math.round(performance.now() - t)}ms · ${engine}`;
     window.lastItems = items;
   } catch (err) { stop(); fail("사진을 읽을 수 없습니다: " + err.message); }
