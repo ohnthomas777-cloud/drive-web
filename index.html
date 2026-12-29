@@ -76,7 +76,7 @@ const laneInk = laneInput.getContext("2d", { willReadFrequently: true });
 const laneData = new Float32Array(3 * LW * LH);
 const mask = document.createElement("canvas");
 mask.width = MW; mask.height = MH;
-const maskInk = mask.getContext("2d");
+const maskInk = mask.getContext("2d"), maskImage = maskInk.createImageData(MW, MH);
 let laneSession = null, hasMask = false;
 let session, engine = "", inferMs = 0, stream = null, running = false, wake = null, watch = null, lastFix = 0;
 
@@ -120,14 +120,20 @@ async function load() {
   } catch (e) { $("status").textContent = "준비하지 못했습니다: " + e.message; }
 }
 
+// 결과를 복사한 뒤 추론에 쓴 메모리를 바로 돌려준다.
+async function run(net, name, data, height, width) {
+  const image = new ort.Tensor("float32", data, [1, 3, height, width]);
+  const out = await net.run({ image }), result = out[name].data.slice();
+  out[name].dispose(); image.dispose();
+  return result;
+}
+
 async function infer(data) {
-  const out = await session.run({ image: new ort.Tensor("float32", data, [1, 3, H, W]) });
-  return out.raw.data;
+  return run(session, "raw", data, H, W);
 }
 
 async function inferLanes(data) {
-  const out = await laneSession.run({ image: new ort.Tensor("float32", data, [1, 3, LH, LW]) });
-  return out.mask.data;
+  return run(laneSession, "mask", data, LH, LW);
 }
 
 // 도로(초록)와 차선(노랑)을 찾아 반투명 그림으로 만든다. 채널은 RGB 순서다.
@@ -137,7 +143,8 @@ async function findLanes(source) {
   for (let i = 0; i < n; i++) {
     laneData[i] = px[i * 4]; laneData[n + i] = px[i * 4 + 1]; laneData[2 * n + i] = px[i * 4 + 2];
   }
-  const v = await inferLanes(laneData), image = maskInk.createImageData(MW, MH);
+  const v = await inferLanes(laneData), image = maskImage;
+  image.data.fill(0);
   for (let i = 0; i < m; i++) {
     const color = v[m + i] > 0 ? [255, 220, 60, 220] : v[i] > 0 ? [60, 170, 120, 90] : null;
     if (color) image.data.set(color, i * 4);
@@ -359,11 +366,15 @@ function overlap(a, b) {
   return w * h / (area(a) + area(b) - w * h);
 }
 
+const overlayInk = $("overlay").getContext("2d");
 let guideUntil = 0;
 function draw(items, width, height, picture, leadId = null) {
-  const c = $("overlay"), r = window.devicePixelRatio || 1, sw = c.clientWidth, sh = c.clientHeight;
-  c.width = sw * r; c.height = sh * r;
-  const g = c.getContext("2d"); g.scale(r, r);
+  const c = $("overlay"), r = Math.min(2, window.devicePixelRatio || 1), sw = c.clientWidth, sh = c.clientHeight;
+  // 크기를 다시 정하면 메모리를 새로 잡는다. 아이폰에서 페이지가 종료되지 않도록 바뀔 때만 한다.
+  const cw = Math.round(sw * r), ch = Math.round(sh * r);
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+  const g = overlayInk;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cw, ch); g.setTransform(r, 0, 0, r, 0, 0);
   if (!width) return;
   const f = Math.min(sw / width, sh / height), vw = width * f, vh = height * f, ox = (sw - vw) / 2, oy = (sh - vh) / 2;
   view = { ox, oy, vw, vh };
@@ -414,7 +425,7 @@ async function start() {
   fail(""); $("go").disabled = true;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false,
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30 } } });
     stream.getVideoTracks()[0].onended = () => { if (running) { stop(); fail("카메라가 중단됐습니다. 다시 시작하세요."); } };
     $("video").srcObject = stream; await $("video").play();
     running = true;
@@ -427,13 +438,30 @@ async function start() {
   $("go").disabled = false;
 }
 
+let light = false;                           // 지난번에 비정상 종료됐으면 가벼운 설정으로 시작한다.
+// 정상 종료 표시 없이 페이지가 다시 열렸다면, 지난번에 얼마나 버텼는지 알려 준다.
+function note(ms) { try { ms === null ? localStorage.removeItem("alive") : localStorage.setItem("alive", String(ms)); } catch {} }
+try {
+  const last = localStorage.getItem("alive");
+  if (last !== null) {
+    const sec = Math.round(last / 1000);
+    fail(`지난번에 약 ${Math.floor(sec / 60)}분 ${sec % 60}초 동작하다가 비정상 종료됐습니다. 이번에는 가벼운 설정으로 시작합니다. 이 문구를 캡처해 보내 주세요.`);
+    light = true;
+  }
+  note(null);
+} catch {}
+
 async function loop() {
   const v = $("video"); const tracker = new Tracker(), picker = new LeadPicker();
   autoAim = true; guideUntil = performance.now() + 6000; redraw = null;
+  const opened = performance.now(); let noted = opened; note(0);
   let turn = 0, count = 0, sum = 0, inferSum = 0, worst = 0, summary = "", since = performance.now();
   while (running) {
+    const began = performance.now();
     if (v.readyState >= 2 && v.videoWidth && !document.hidden) {
-      const t = performance.now(), w = v.videoWidth, h = v.videoHeight;
+      // 모델 입력은 512x320이라 원본을 줄여도 인식은 같고 메모리는 줄어든다.
+      const small = Math.min(1, 960 / Math.max(v.videoWidth, v.videoHeight));
+      const t = performance.now(), w = Math.round(v.videoWidth * small), h = Math.round(v.videoHeight * small);
       try {
         if (shot.width !== w || shot.height !== h) { shot.width = w; shot.height = h; }
         shotInk.drawImage(v, 0, 0, w, h);
@@ -442,7 +470,7 @@ async function loop() {
         const lead = picker.update(tracker.tracks, now, w / h);
         const signs = items.filter(d => !GROUP[d.kind] && d.score >= 0.3);
         for (const d of signs) if (d.kind === "신호등") d.light = lightColor(shotInk, d, w, h);
-        if (laneSession && $("lanes").checked && turn++ % LANE_EVERY === 0) await findLanes(shot);
+        if (laneSession && $("lanes").checked && turn++ % (light ? LANE_EVERY * 2 : LANE_EVERY) === 0) await findLanes(shot);
         if (!running) break;
         draw([...tracks, ...signs], w, h, shot, lead);
         summary = `앞차 바뀜 ${picker.switches} · 끊김 ${picker.drops}`;
@@ -450,12 +478,14 @@ async function loop() {
       const ms = performance.now() - t; count++; sum += ms; inferSum += inferMs; worst = Math.max(worst, ms);
     }
     const now = performance.now();
+    if (now - noted >= 5000) { noted = now; note(now - opened); }
     if (now - since >= 1000) {
       $("info").textContent = count ? `초당 ${(count * 1000 / (now - since)).toFixed(1)}회 · ${Math.round(sum / count)}ms (추론 ${Math.round(inferSum / count)}, 최대 ${Math.round(worst)}) · ${engine}\n${summary}` : "대기 중";
       count = sum = inferSum = worst = 0; since = now;
     }
     if (now - lastFix > 3000) $("kmh").textContent = "--";
-    await new Promise(requestAnimationFrame);
+    // 발열을 줄이려고 초당 12회(가벼운 설정은 8회)를 넘지 않게 쉰다.
+    await new Promise(done => setTimeout(done, Math.max(4, (light ? 125 : 83) - (performance.now() - began))));
   }
 }
 
@@ -478,7 +508,7 @@ function stop() {
   stream?.getTracks().forEach(t => t.stop()); stream = null; $("video").srcObject = null;
   if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null;
   wake?.release().catch(() => {}); wake = null;
-  redraw = null; view = null; draw([], 0, 0);
+  note(null); redraw = null; view = null; draw([], 0, 0);
   for (const id of ["video", "photo", "speed", "info", "stop"]) show(id, false);
   show("start", true);
 }
